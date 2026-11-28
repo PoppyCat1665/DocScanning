@@ -188,25 +188,6 @@ class _HomeScreenState extends State<HomeScreen> {
               'DocScanning',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: const Color(0xFF00E676).withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: const Color(0xFF00E676).withValues(alpha: 0.5),
-                ),
-              ),
-              child: const Text(
-                'OFFLINE',
-                style: TextStyle(
-                  color: Color(0xFF00E676),
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
           ],
         ),
         actions: [
@@ -280,7 +261,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 8),
             const Text(
-              'Scan worksheets, forms, or notes 100% offline. Remove handwriting, annotate, and export to PDF.',
+              'Scan worksheets, forms, or notes. Remove handwriting, annotate, and export to PDF.',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white60, fontSize: 13),
             ),

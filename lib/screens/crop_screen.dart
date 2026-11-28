@@ -52,10 +52,14 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<void> _reAutoDetect() async {
+    final img = _decodedImage;
     setState(() => _isProcessing = true);
     try {
-      final detected =
-          await VisionService.detectPaperCorners(widget.originalBytes);
+      final detected = await VisionService.detectPaperCorners(
+        widget.originalBytes,
+        expectedWidth: img?.width,
+        expectedHeight: img?.height,
+      );
       if (mounted) {
         setState(() => _corners = List<Offset>.from(detected.corners));
       }
@@ -65,24 +69,27 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<void> _confirmAndWarp() async {
+    final img = _decodedImage;
     setState(() => _isProcessing = true);
     try {
       final croppedBytes = await VisionService.warpDocument(
         widget.originalBytes,
         _corners,
+        expectedWidth: img?.width,
+        expectedHeight: img?.height,
       );
-      final smartColored = await VisionService.applyFilter(
+      final autoBw = await VisionService.applyFilter(
         croppedBytes,
-        FilterPreset.smartColor,
+        FilterPreset.crispBW,
       );
 
       final page = ScanPage(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
         originalBytes: widget.originalBytes,
         croppedBytes: croppedBytes,
-        displayBytes: smartColored,
+        displayBytes: autoBw,
         corners: List<Offset>.from(_corners),
-        activeFilter: FilterPreset.smartColor,
+        activeFilter: FilterPreset.crispBW,
       );
 
       if (!mounted) return;

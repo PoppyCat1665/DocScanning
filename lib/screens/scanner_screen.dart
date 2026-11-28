@@ -2,23 +2,21 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../models/scan_page.dart';
-import '../services/pdf_export_service.dart';
 import '../services/vision_service.dart';
 import '../widgets/document_overlay_painter.dart';
-import '../widgets/page_tray.dart';
 import 'crop_screen.dart';
-import 'edit_screen.dart';
 
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({
     super.key,
-    this.initialBatchMode = false,
+    this.initialBatchMode = true,
   });
 
   final bool initialBatchMode;
@@ -38,7 +36,6 @@ class _ScannerScreenState extends State<ScannerScreen>
   String? _cameraError;
   bool _isCapturing = false;
   bool _showShutterFlash = false;
-  bool _isExporting = false;
   bool _autoCaptureEnabled = true;
   late bool _isBatchMode;
   FlashMode _flashMode = FlashMode.off;
@@ -50,6 +47,10 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Offset? _focusPointNorm;
   Timer? _focusHideTimer;
+
+  // Batch floating preview animation state
+  Uint8List? _floatingPreviewBytes;
+  bool _shrinkPreviewToCorner = false;
 
   final List<ScanPage> _pages = [];
 
@@ -194,7 +195,6 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
-    // Temporal EMA smoothing to prevent jitter on patterned backgrounds
     List<Offset> smoothed = quad.corners;
     double nextProgress = 0.0;
 
@@ -233,6 +233,15 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<(int, int)> _decodeImageDimensions(Uint8List bytes) async {
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromList(bytes, completer.complete);
+    final img = await completer.future;
+    final dims = (img.width, img.height);
+    img.dispose();
+    return dims;
+  }
+
   Future<void> _captureFromCamera() async {
     final controller = _controller;
     if (controller == null ||
@@ -247,19 +256,22 @@ class _ScannerScreenState extends State<ScannerScreen>
       _stabilityProgress = 0.0;
     });
 
-    // Brief visual shutter flash so user sees exact capture moment
-    Future.delayed(const Duration(milliseconds: 120), () {
+    Future.delayed(const Duration(milliseconds: 110), () {
       if (mounted) setState(() => _showShutterFlash = false);
     });
 
     try {
-      // Take picture immediately BEFORE stopping image stream to minimize shutter lag
       final xFile = await controller.takePicture();
-      if (controller.value.isStreamingImages) {
-        await controller.stopImageStream().catchError((_) {});
-      }
       final bytes = await xFile.readAsBytes();
-      await _openCropperForBytes(bytes);
+
+      if (_isBatchMode) {
+        await _processBatchCapture(bytes);
+      } else {
+        if (controller.value.isStreamingImages) {
+          await controller.stopImageStream().catchError((_) {});
+        }
+        await _openSingleCropper(bytes);
+      }
     } finally {
       if (mounted) {
         setState(() => _isCapturing = false);
@@ -271,6 +283,49 @@ class _ScannerScreenState extends State<ScannerScreen>
         }
       }
     }
+  }
+
+  Future<void> _processBatchCapture(Uint8List bytes) async {
+    final (w, h) = await _decodeImageDimensions(bytes);
+    final detected = await VisionService.detectPaperCorners(
+      bytes,
+      expectedWidth: w,
+      expectedHeight: h,
+    );
+    final cropped = await VisionService.warpDocument(
+      bytes,
+      detected.corners,
+      expectedWidth: w,
+      expectedHeight: h,
+    );
+    final bwBytes = await VisionService.applyFilter(
+      cropped,
+      FilterPreset.crispBW,
+    );
+
+    final page = ScanPage(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      originalBytes: bytes,
+      croppedBytes: cropped,
+      displayBytes: bwBytes,
+      corners: detected.corners,
+      activeFilter: FilterPreset.crispBW,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _pages.add(page);
+      _floatingPreviewBytes = bwBytes;
+      _shrinkPreviewToCorner = false;
+    });
+
+    // Show full preview briefly, then scale down into the bottom-right thumbnail
+    await Future.delayed(const Duration(milliseconds: 650));
+    if (!mounted) return;
+    setState(() => _shrinkPreviewToCorner = true);
+    await Future.delayed(const Duration(milliseconds: 320));
+    if (!mounted) return;
+    setState(() => _floatingPreviewBytes = null);
   }
 
   Future<void> _importFromGallery() async {
@@ -280,11 +335,15 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     setState(() => _isCapturing = true);
     try {
-      if (_controller?.value.isStreamingImages == true) {
-        await _controller?.stopImageStream().catchError((_) {});
-      }
       final bytes = await picked.readAsBytes();
-      await _openCropperForBytes(bytes);
+      if (_isBatchMode) {
+        await _processBatchCapture(bytes);
+      } else {
+        if (_controller?.value.isStreamingImages == true) {
+          await _controller?.stopImageStream().catchError((_) {});
+        }
+        await _openSingleCropper(bytes);
+      }
     } finally {
       if (mounted) {
         setState(() => _isCapturing = false);
@@ -298,8 +357,13 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
-  Future<void> _openCropperForBytes(Uint8List imageBytes) async {
-    final detected = await VisionService.detectPaperCorners(imageBytes);
+  Future<void> _openSingleCropper(Uint8List imageBytes) async {
+    final (w, h) = await _decodeImageDimensions(imageBytes);
+    final detected = await VisionService.detectPaperCorners(
+      imageBytes,
+      expectedWidth: w,
+      expectedHeight: h,
+    );
     if (!mounted) return;
 
     final newPage = await Navigator.of(context).push<ScanPage>(
@@ -312,22 +376,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
 
     if (newPage != null && mounted) {
-      if (!_isBatchMode) {
-        Navigator.of(context).pop([newPage]);
-        return;
-      }
-      setState(() => _pages.add(newPage));
-    }
-  }
-
-  Future<void> _editExistingPage(int index) async {
-    final updated = await Navigator.of(context).push<ScanPage>(
-      MaterialPageRoute(
-        builder: (_) => EditScreen(page: _pages[index]),
-      ),
-    );
-    if (updated != null && mounted) {
-      setState(() => _pages[index] = updated);
+      Navigator.of(context).pop([newPage]);
     }
   }
 
@@ -361,14 +410,10 @@ class _ScannerScreenState extends State<ScannerScreen>
     await controller.setExposurePoint(point).catchError((_) {});
   }
 
-  Future<void> _exportPdf() async {
-    if (_pages.isEmpty || _isExporting) return;
-    setState(() => _isExporting = true);
-    try {
-      await PdfExportService.exportAndSharePdf(_pages);
-    } finally {
-      if (mounted) setState(() => _isExporting = false);
-    }
+  void _finishBatch() {
+    Navigator.of(context).pop(
+      _pages.isEmpty ? null : List<ScanPage>.from(_pages),
+    );
   }
 
   @override
@@ -383,21 +428,6 @@ class _ScannerScreenState extends State<ScannerScreen>
               child: _buildCameraViewport(),
             ),
             _buildCaptureControls(),
-            if (_isBatchMode)
-              PageTray(
-                pages: _pages,
-                isExporting: _isExporting,
-                onSelectPage: _editExistingPage,
-                onDeletePage: (idx) => setState(() => _pages.removeAt(idx)),
-                onReorderPages: (oldIdx, newIdx) {
-                  setState(() {
-                    if (newIdx > oldIdx) newIdx -= 1;
-                    final item = _pages.removeAt(oldIdx);
-                    _pages.insert(newIdx, item);
-                  });
-                },
-                onExportPdf: _exportPdf,
-              ),
           ],
         ),
       ),
@@ -417,9 +447,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       child: Row(
         children: [
           IconButton(
-            onPressed: () => Navigator.of(context).pop(
-              _pages.isEmpty ? null : List<ScanPage>.from(_pages),
-            ),
+            onPressed: _finishBatch,
             icon: const Icon(Icons.arrow_back_rounded),
             tooltip: 'Back to Main Menu',
           ),
@@ -508,6 +536,11 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     return LayoutBuilder(
       builder: (context, constraints) {
+        final previewW =
+            _controller!.value.previewSize?.height ?? constraints.maxWidth;
+        final previewH =
+            _controller!.value.previewSize?.width ?? constraints.maxHeight;
+
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapDown: (details) =>
@@ -515,22 +548,26 @@ class _ScannerScreenState extends State<ScannerScreen>
           child: Stack(
             fit: StackFit.expand,
             children: [
+              // CameraPreview + DocumentOverlayPainter share the exact same coordinate box
               ClipRect(
                 child: FittedBox(
                   fit: BoxFit.cover,
                   child: SizedBox(
-                    width: _controller!.value.previewSize?.height ??
-                        constraints.maxWidth,
-                    height: _controller!.value.previewSize?.width ??
-                        constraints.maxHeight,
-                    child: CameraPreview(_controller!),
+                    width: previewW,
+                    height: previewH,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        CameraPreview(_controller!),
+                        CustomPaint(
+                          painter: DocumentOverlayPainter(
+                            corners: _liveQuad?.corners,
+                            stabilityProgress: _stabilityProgress,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ),
-              CustomPaint(
-                painter: DocumentOverlayPainter(
-                  corners: _liveQuad?.corners,
-                  stabilityProgress: _stabilityProgress,
                 ),
               ),
               if (_showShutterFlash)
@@ -581,6 +618,43 @@ class _ScannerScreenState extends State<ScannerScreen>
                     ),
                   ),
                 ),
+
+              // Floating batch preview that scales down into the bottom-right corner
+              if (_floatingPreviewBytes != null)
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 300),
+                  curve: Curves.easeInOutCubic,
+                  left: _shrinkPreviewToCorner
+                      ? constraints.maxWidth - 76
+                      : 24,
+                  right: _shrinkPreviewToCorner ? 14 : 24,
+                  top: _shrinkPreviewToCorner
+                      ? constraints.maxHeight - 92
+                      : 24,
+                  bottom: _shrinkPreviewToCorner ? 12 : 24,
+                  child: IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: const Color(0xFF00E5FF),
+                          width: 2.5,
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Colors.black87,
+                            blurRadius: 16,
+                          ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Image.memory(
+                        _floatingPreviewBytes!,
+                        fit: BoxFit.contain,
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         );
@@ -590,12 +664,11 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Widget _buildCaptureControls() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 14),
       color: const Color(0xFF12161C),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Single vs Batch mode selector
           SegmentedButton<bool>(
             segments: const [
               ButtonSegment(
@@ -653,26 +726,56 @@ class _ScannerScreenState extends State<ScannerScreen>
                   ),
                 ),
               ),
+              // Bottom-right latest batch thumbnail + Done button
               SizedBox(
-                width: 72,
+                width: 76,
+                height: 58,
                 child: _isBatchMode && _pages.isNotEmpty
-                    ? FilledButton(
-                        onPressed: () => Navigator.of(context)
-                            .pop(List<ScanPage>.from(_pages)),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF00E676),
-                          foregroundColor: Colors.black,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                        ),
-                        child: Text(
-                          'Done (${_pages.length})',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
-                          ),
+                    ? GestureDetector(
+                        onTap: _finishBatch,
+                        child: Stack(
+                          alignment: Alignment.centerRight,
+                          children: [
+                            Container(
+                              width: 46,
+                              height: 58,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: const Color(0xFF00E676),
+                                  width: 2,
+                                ),
+                              ),
+                              clipBehavior: Clip.antiAlias,
+                              child: Image.memory(
+                                _pages.last.displayBytes,
+                                fit: BoxFit.cover,
+                                gaplessPlayback: true,
+                              ),
+                            ),
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF00E676),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '${_pages.length}',
+                                  style: const TextStyle(
+                                    color: Colors.black,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       )
                     : const SizedBox.shrink(),

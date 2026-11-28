@@ -49,7 +49,7 @@ class OfflineCleanerService {
           final cleaned = cv.inpaint(
             src,
             finalMask,
-            3.0,
+            5.0,
             cv.INPAINT_TELEA,
           );
           try {
@@ -165,7 +165,7 @@ class OfflineCleanerService {
     final rawTableLines = cv.bitwiseOR(hLines, vLines);
 
     // Dilate table lines slightly to lock border anti-aliasing
-    final lockKernel = cv.getStructuringElement(cv.MORPH_RECT, (5, 5));
+    final lockKernel = cv.getStructuringElement(cv.MORPH_RECT, (3, 3));
     final protectedTableMask = cv.dilate(rawTableLines, lockKernel);
 
     hKernel.dispose();
@@ -178,8 +178,8 @@ class OfflineCleanerService {
     // STAGE 1B: HSV Color Isolation (Blue/Colored Pens) + Graphite Pencil
     // -----------------------------------------------------------------------
     final hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV);
-    // Colored pen ink: noticeable saturation (S >= 45) & not blown-out white
-    final lowSatLower = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [0, 45, 30]);
+    // Colored pen ink: noticeable saturation (S >= 28) & not blown-out white
+    final lowSatLower = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [0, 28, 25]);
     final lowSatUpper = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [180, 255, 245]);
     final coloredInkMask = cv.inRange(hsv, lowSatLower, lowSatUpper);
     hsv.dispose();
@@ -187,9 +187,8 @@ class OfflineCleanerService {
     lowSatUpper.dispose();
 
     // Light/medium gray graphite pencil: foreground pixels with mid-range L
-    // (darker than paper, lighter than crisp black printed ink)
-    final pencilLower = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [85]);
-    final pencilUpper = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [205]);
+    final pencilLower = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [65]);
+    final pencilUpper = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [215]);
     final midGray = cv.inRange(lChannel, pencilLower, pencilUpper);
     final graphiteMask = cv.bitwiseAND(fgBinary, midGray);
     pencilLower.dispose();
@@ -229,9 +228,9 @@ class OfflineCleanerService {
       cv.CCL_DEFAULT,
     );
 
-    // Build a printed-text protection mask & large/cursive handwriting mask
+    // Build a printed-text protection mask & handwriting mask
     final protectedPrintedMask = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
-    final cursiveStrokeMask = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
+    final handwritingCompMask = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
 
     for (int label = 1; label < numLabels; label++) {
       final compX = stats.at<int>(label, cv.CC_STAT_LEFT);
@@ -246,7 +245,6 @@ class OfflineCleanerService {
       final bboxArea = math.max(1, compW * compH);
       final fillRatio = area / bboxArea;
 
-      // Sample stroke-width variance inside component bounding box
       final swStats = _measureStrokeWidthStats(
         labels,
         distTransform,
@@ -257,27 +255,25 @@ class OfflineCleanerService {
         compH,
       );
 
-      final isSmallPrintedGlyph = compH >= 8 &&
-          compH <= math.max(48, h ~/ 28) &&
-          compW <= math.max(60, w ~/ 20) &&
-          aspect >= 0.15 &&
-          aspect <= 4.5 &&
-          fillRatio >= 0.18 &&
-          swStats.cvRatio < 0.52; // Uniform stroke width -> printed font
+      // Strictly uniform, compact printed glyphs
+      final isUniformPrintedGlyph = compH >= 8 &&
+          compH <= math.max(36, h ~/ 38) &&
+          compW <= math.max(42, w ~/ 28) &&
+          aspect >= 0.2 &&
+          aspect <= 2.4 &&
+          fillRatio >= 0.22 &&
+          swStats.cvRatio < 0.34;
 
-      final isWideHandwriting =
-          compW > w ~/ 8 || compH > h ~/ 12 || swStats.cvRatio >= 0.58;
-
-      if (isSmallPrintedGlyph && !isWideHandwriting) {
+      if (isUniformPrintedGlyph) {
         cv.rectangle(
           protectedPrintedMask,
           cv.Rect(compX, compY, compW, compH),
           cv.Scalar.all(255),
           thickness: -1,
         );
-      } else if (isWideHandwriting) {
+      } else {
         cv.rectangle(
-          cursiveStrokeMask,
+          handwritingCompMask,
           cv.Rect(compX, compY, compW, compH),
           cv.Scalar.all(255),
           thickness: -1,
@@ -290,24 +286,27 @@ class OfflineCleanerService {
     centroids.dispose();
     distTransform.dispose();
 
-    // Restrict cursiveStrokeMask to actual foreground pixels
-    final cursiveFg = cv.bitwiseAND(cursiveStrokeMask, fgNoTable);
-    cursiveStrokeMask.dispose();
+    // Restrict masks to actual foreground pixels (never protect empty background)
+    final protectedPrintedFg = cv.bitwiseAND(protectedPrintedMask, fgNoTable);
+    protectedPrintedMask.dispose();
+    final handwritingCompFg = cv.bitwiseAND(handwritingCompMask, fgNoTable);
+    handwritingCompMask.dispose();
 
-    // Candidate handwriting = (HSV colored pen | graphite pencil | wide/variable cursive)
-    final candidateHandwriting = cv.bitwiseOR(colorAndGraphite, cursiveFg);
+    // Candidate handwriting = (HSV colored pen | graphite pencil | variable/cursive components)
+    final candidateHandwriting = cv.bitwiseOR(colorAndGraphite, handwritingCompFg);
     colorAndGraphite.dispose();
-    cursiveFg.dispose();
+    handwritingCompFg.dispose();
 
     // -----------------------------------------------------------------------
     // STAGE 2: Subtract Protected Table + Printed Text Mask & Dilate for Inpaint
     // -----------------------------------------------------------------------
-    final protectedAll = cv.bitwiseOR(protectedTableMask, protectedPrintedMask);
+    final protectedAll = cv.bitwiseOR(protectedTableMask, protectedPrintedFg);
+    protectedPrintedFg.dispose();
     final unprotected = cv.bitwiseNOT(protectedAll);
     final rawHandwriting = cv.bitwiseAND(candidateHandwriting, unprotected);
 
-    // Dilate slightly (3x3) to cover anti-aliased pen/pencil halos
-    final haloKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (3, 3));
+    // Dilate (5x5) to cover anti-aliased pen/pencil halos completely
+    final haloKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (5, 5));
     final finalHandwritingMask = cv.dilate(rawHandwriting, haloKernel);
 
     // Dispose all remaining intermediate Mats
@@ -320,7 +319,6 @@ class OfflineCleanerService {
     protectedTableMask.dispose();
     notTable.dispose();
     fgNoTable.dispose();
-    protectedPrintedMask.dispose();
     candidateHandwriting.dispose();
     protectedAll.dispose();
     unprotected.dispose();

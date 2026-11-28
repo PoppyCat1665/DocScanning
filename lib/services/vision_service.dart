@@ -227,9 +227,20 @@ class VisionService {
       ];
 
   /// Detect paper corners from encoded image bytes (used after capture or gallery import).
-  static Future<DetectedQuad> detectPaperCorners(Uint8List imageBytes) {
+  static Future<DetectedQuad> detectPaperCorners(
+    Uint8List imageBytes, {
+    int? expectedWidth,
+    int? expectedHeight,
+  }) {
     return Isolate.run(() {
-      final mat = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+      cv.Mat mat = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+      if (expectedWidth != null &&
+          expectedHeight != null &&
+          ((mat.cols > mat.rows) != (expectedWidth > expectedHeight))) {
+        final rotated = cv.rotate(mat, cv.ROTATE_90_CLOCKWISE);
+        mat.dispose();
+        mat = rotated;
+      }
       try {
         // Resize down to max 720px for fast, clean contour detection
         final maxDim = math.max(mat.cols, mat.rows);
@@ -263,9 +274,9 @@ class VisionService {
   /// as well as colored/pastel paper (via A/B chromatic edges), then bridges outer
   /// border gaps using MORPH_CLOSE while ignoring internal table gridlines.
   static DetectedQuad? _detectQuadInMat(cv.Mat bgr) {
-    // Median blur suppresses fine repeating fabric/bedsheet patterns while
-    // preserving sharp paper-border step edges.
-    final denoised = cv.medianBlur(bgr, 7);
+    // Light median blur suppresses repeating fabric/bedsheet patterns while
+    // keeping sharp outer paper corners intact.
+    final denoised = cv.medianBlur(bgr, 5);
     final lab = cv.cvtColor(denoised, cv.COLOR_BGR2Lab);
     denoised.dispose();
     final channels = cv.split(lab);
@@ -276,20 +287,24 @@ class VisionService {
     final bChan = channels[2];
 
     // Sensitive edge detection on L (shadows on white-on-white) + A/B (colored/pastel paper)
-    final lBlur = cv.gaussianBlur(lChan, (7, 7), 1.6);
-    final aBlur = cv.gaussianBlur(aChan, (7, 7), 1.6);
-    final bBlur = cv.gaussianBlur(bChan, (7, 7), 1.6);
+    final lBlur = cv.gaussianBlur(lChan, (5, 5), 1.2);
+    final aBlur = cv.gaussianBlur(aChan, (5, 5), 1.2);
+    final bBlur = cv.gaussianBlur(bChan, (5, 5), 1.2);
 
-    final lEdges = cv.canny(lBlur, 35, 110);
-    final aEdges = cv.canny(aBlur, 28, 85);
-    final bEdges = cv.canny(bBlur, 28, 85);
+    final lEdges = cv.canny(lBlur, 25, 80);
+    final aEdges = cv.canny(aBlur, 22, 70);
+    final bEdges = cv.canny(bBlur, 22, 70);
 
     final abEdges = cv.bitwiseOR(aEdges, bEdges);
     final combinedEdges = cv.bitwiseOR(lEdges, abEdges);
 
-    // Bridge gaps in outer paper boundary without merging internal gridlines
-    final closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (13, 13));
-    final closedEdges = cv.morphologyEx(combinedEdges, cv.MORPH_CLOSE, closeKernel);
+    // Lightly dilate then close to hug the true outer paper border without shrinking inward
+    final dilateKernel = cv.getStructuringElement(cv.MORPH_RECT, (3, 3));
+    final dilated = cv.dilate(combinedEdges, dilateKernel);
+    final closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (9, 9));
+    final closedEdges = cv.morphologyEx(dilated, cv.MORPH_CLOSE, closeKernel);
+    dilateKernel.dispose();
+    dilated.dispose();
 
     // Clean up intermediate Mats
     lChan.dispose();
@@ -329,7 +344,7 @@ class VisionService {
       if (rectArea <= 0 || (area / rectArea) < 0.68) continue;
 
       final peri = cv.arcLength(contour, true);
-      for (final factor in [0.02, 0.03, 0.045]) {
+      for (final factor in [0.012, 0.018, 0.026, 0.036]) {
         final approx = cv.approxPolyDP(contour, factor * peri, true);
         if (approx.length == 4 && cv.isContourConvex(approx)) {
           final pts = <Offset>[];
@@ -377,10 +392,19 @@ class VisionService {
   /// Flatten the document using cv.getPerspectiveTransform + cv.warpPerspective.
   static Future<Uint8List> warpDocument(
     Uint8List imageBytes,
-    List<Offset> normalizedCorners,
-  ) {
+    List<Offset> normalizedCorners, {
+    int? expectedWidth,
+    int? expectedHeight,
+  }) {
     return Isolate.run(() {
-      final src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+      cv.Mat src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+      if (expectedWidth != null &&
+          expectedHeight != null &&
+          ((src.cols > src.rows) != (expectedWidth > expectedHeight))) {
+        final rotated = cv.rotate(src, cv.ROTATE_90_CLOCKWISE);
+        src.dispose();
+        src = rotated;
+      }
       try {
         final w = src.cols.toDouble();
         final h = src.rows.toDouble();

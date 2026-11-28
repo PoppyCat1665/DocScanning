@@ -142,20 +142,27 @@ class _EditScreenState extends State<EditScreen> {
 
     setState(() {
       _isBusy = true;
-      _busyLabel = 'Removing handwriting offline...';
+      _busyLabel = 'Removing handwriting...';
     });
 
     try {
-      final sourceForClean = _page.displayBytes;
+      final preClean = _page.displayBytes;
+      // Run detection on croppedBytes (full color) for better pen/pencil separation
       final result =
-          await OfflineCleanerService.removeHandwriting(sourceForClean);
+          await OfflineCleanerService.removeHandwriting(_page.croppedBytes);
+      final finalDisplay = _page.activeFilter == FilterPreset.original
+          ? result.cleanedBytes
+          : await VisionService.applyFilter(
+              result.cleanedBytes,
+              _page.activeFilter,
+            );
       if (!mounted) return;
 
       _undoStack.clear();
       setState(() {
         _page = _page.copyWith(
-          preCleanBytes: sourceForClean,
-          displayBytes: result.cleanedBytes,
+          preCleanBytes: preClean,
+          displayBytes: finalDisplay,
           handwritingMaskBytes: result.maskBytes,
           handwritingRemoved: true,
         );
@@ -498,8 +505,8 @@ class _EditScreenState extends State<EditScreen> {
                       ),
                       label: Text(
                         _page.handwritingRemoved
-                            ? 'Handwriting Removed (Offline) — Tap to Revert'
-                            : 'Remove Handwriting (100% Offline)',
+                            ? 'Handwriting Removed — Tap to Revert'
+                            : 'Remove Handwriting',
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ),
