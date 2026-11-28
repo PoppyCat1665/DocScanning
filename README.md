@@ -4,11 +4,11 @@
 Zero cloud APIs, zero internet calls, zero API keys — `android.permission.INTERNET` is not even requested.
 
 <p align="left">
-  <a href="https://github.com/PoppyCat1665/DocScanning/releases/download/v1.0.0/DocScanning-v1.0.0.apk">
-    <img src="https://img.shields.io/badge/Download_APK-v1.0.0-00E5FF?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
+  <a href="https://github.com/PoppyCat1665/DocScanning/releases/download/v1.1.0/DocScanning-v1.1.0.apk">
+    <img src="https://img.shields.io/badge/Download_APK-v1.1.0-00E5FF?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
   </a>
   <a href="https://github.com/PoppyCat1665/DocScanning/releases">
-    <img src="https://img.shields.io/badge/Releases-v1.0.0-00E676?style=for-the-badge" alt="Releases" />
+    <img src="https://img.shields.io/badge/Releases-v1.1.0-00E676?style=for-the-badge" alt="Releases" />
   </a>
   <img src="https://img.shields.io/badge/Offline-100%25_On--Device-12161C?style=for-the-badge" alt="100% Offline" />
 </p>
@@ -17,9 +17,10 @@ Zero cloud APIs, zero internet calls, zero API keys — `android.permission.INTE
 
 ## Versions
 
-| Version | Date | Platform | APK Size | Status | Download | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **v1.0.0** | 2026-11-28 | Android 7.0+ (API 24+) / iOS | 137.8 MB | Latest | [Download `DocScanning-v1.0.0.apk`](https://github.com/PoppyCat1665/DocScanning/releases/download/v1.0.0/DocScanning-v1.0.0.apk) | Initial release: LAB paper detection, 4-corner loupe cropper, paper-safe filters, 2-stage offline handwriting removal + touch-up brush, multi-page PDF export |
+| Version | Date | Platform | Status | Download | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **v1.1.0** | 2026-11-28 | Android 7.0+ (API 24+) / iOS | Latest | [Download `DocScanning-v1.1.0.apk`](https://github.com/PoppyCat1665/DocScanning/releases/download/v1.1.0/DocScanning-v1.1.0.apk) | Main menu library with past scans, Annotate mode, Single/Batch toggle, higher-res scans, faster shutter capture, patterned-background edge stability, camera resume fix, and GitHub auto-update check |
+| **v1.0.0** | 2026-11-28 | Android 7.0+ (API 24+) / iOS | Archived | [Download `DocScanning-v1.0.0.apk`](https://github.com/PoppyCat1665/DocScanning/releases/download/v1.0.0/DocScanning-v1.0.0.apk) | Initial release: LAB paper detection, 4-corner loupe cropper, paper-safe filters, 2-stage offline handwriting removal + touch-up brush, multi-page PDF export |
 
 ---
 

@@ -16,7 +16,12 @@ import 'crop_screen.dart';
 import 'edit_screen.dart';
 
 class ScannerScreen extends StatefulWidget {
-  const ScannerScreen({super.key});
+  const ScannerScreen({
+    super.key,
+    this.initialBatchMode = false,
+  });
+
+  final bool initialBatchMode;
 
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
@@ -29,10 +34,13 @@ class _ScannerScreenState extends State<ScannerScreen>
   final ImagePicker _picker = ImagePicker();
 
   bool _isInitializing = true;
+  bool _isReleasingCamera = false;
   String? _cameraError;
   bool _isCapturing = false;
+  bool _showShutterFlash = false;
   bool _isExporting = false;
   bool _autoCaptureEnabled = true;
+  late bool _isBatchMode;
   FlashMode _flashMode = FlashMode.off;
 
   DetectedQuad? _liveQuad;
@@ -48,19 +56,30 @@ class _ScannerScreenState extends State<ScannerScreen>
   @override
   void initState() {
     super.initState();
+    _isBatchMode = widget.initialBatchMode;
     WidgetsBinding.instance.addObserver(this);
     _initScanner();
   }
 
   Future<void> _initScanner() async {
+    if (_isReleasingCamera) return;
+    if (mounted) {
+      setState(() {
+        _isInitializing = true;
+        _cameraError = null;
+      });
+    }
+
     try {
       await _edgeIsolate.start();
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
-        setState(() {
-          _cameraError = 'No camera available on this device.';
-          _isInitializing = false;
-        });
+        if (mounted) {
+          setState(() {
+            _cameraError = 'No camera available on this device.';
+            _isInitializing = false;
+          });
+        }
         return;
       }
 
@@ -71,7 +90,7 @@ class _ScannerScreenState extends State<ScannerScreen>
 
       final controller = CameraController(
         rear,
-        ResolutionPreset.high,
+        ResolutionPreset.veryHigh,
         enableAudio: false,
         imageFormatGroup: Platform.isIOS
             ? ImageFormatGroup.bgra8888
@@ -100,17 +119,30 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<void> _releaseCamera() async {
+    final controller = _controller;
+    if (controller == null || _isReleasingCamera) return;
+    _isReleasingCamera = true;
+    _controller = null;
+    try {
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream().catchError((_) {});
+      }
+      await controller.dispose().catchError((_) {});
+    } finally {
+      _isReleasingCamera = false;
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
-
-    if (state == AppLifecycleState.inactive) {
-      controller.stopImageStream().catchError((_) {});
-      controller.dispose();
-      _controller = null;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _releaseCamera();
     } else if (state == AppLifecycleState.resumed) {
-      _initScanner();
+      if (_controller == null || !_controller!.value.isInitialized) {
+        _initScanner();
+      }
     }
   }
 
@@ -118,8 +150,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _focusHideTimer?.cancel();
-    _controller?.stopImageStream().catchError((_) {});
-    _controller?.dispose();
+    _releaseCamera();
     _edgeIsolate.dispose();
     super.dispose();
   }
@@ -128,7 +159,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (_isCapturing || _edgeIsolate.isBusy || !_edgeIsolate.isReady) return;
 
     final now = DateTime.now();
-    if (now.difference(_lastFrameTime).inMilliseconds < 90) return;
+    if (now.difference(_lastFrameTime).inMilliseconds < 95) return;
     _lastFrameTime = now;
 
     final isBgra = image.format.group == ImageFormatGroup.bgra8888;
@@ -163,23 +194,37 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
-    double nextProgress = _stabilityProgress;
+    // Temporal EMA smoothing to prevent jitter on patterned backgrounds
+    List<Offset> smoothed = quad.corners;
+    double nextProgress = 0.0;
+
     if (_prevStableCorners != null) {
       double maxDelta = 0;
       for (int i = 0; i < 4; i++) {
         final d = (quad.corners[i] - _prevStableCorners![i]).distance;
         maxDelta = math.max(maxDelta, d);
       }
-      if (maxDelta < 0.025) {
-        nextProgress = (_stabilityProgress + 0.16).clamp(0.0, 1.0);
+
+      if (maxDelta < 0.14) {
+        smoothed = List.generate(
+          4,
+          (i) => Offset(
+            _prevStableCorners![i].dx * 0.65 + quad.corners[i].dx * 0.35,
+            _prevStableCorners![i].dy * 0.65 + quad.corners[i].dy * 0.35,
+          ),
+        );
+      }
+
+      if (maxDelta < 0.022) {
+        nextProgress = (_stabilityProgress + 0.15).clamp(0.0, 1.0);
       } else {
         nextProgress = 0.0;
       }
     }
 
     setState(() {
-      _liveQuad = quad;
-      _prevStableCorners = quad.corners;
+      _liveQuad = DetectedQuad(corners: smoothed, areaRatio: quad.areaRatio);
+      _prevStableCorners = smoothed;
       _stabilityProgress = nextProgress;
     });
 
@@ -198,19 +243,31 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     setState(() {
       _isCapturing = true;
+      _showShutterFlash = true;
       _stabilityProgress = 0.0;
     });
 
+    // Brief visual shutter flash so user sees exact capture moment
+    Future.delayed(const Duration(milliseconds: 120), () {
+      if (mounted) setState(() => _showShutterFlash = false);
+    });
+
     try {
-      await controller.stopImageStream();
+      // Take picture immediately BEFORE stopping image stream to minimize shutter lag
       final xFile = await controller.takePicture();
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream().catchError((_) {});
+      }
       final bytes = await xFile.readAsBytes();
       await _openCropperForBytes(bytes);
     } finally {
       if (mounted) {
         setState(() => _isCapturing = false);
-        if (_controller != null && _controller!.value.isInitialized) {
-          await _controller!.startImageStream(_onCameraFrame).catchError((_) {});
+        final c = _controller;
+        if (c != null &&
+            c.value.isInitialized &&
+            !c.value.isStreamingImages) {
+          await c.startImageStream(_onCameraFrame).catchError((_) {});
         }
       }
     }
@@ -223,14 +280,19 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     setState(() => _isCapturing = true);
     try {
-      await _controller?.stopImageStream().catchError((_) {});
+      if (_controller?.value.isStreamingImages == true) {
+        await _controller?.stopImageStream().catchError((_) {});
+      }
       final bytes = await picked.readAsBytes();
       await _openCropperForBytes(bytes);
     } finally {
       if (mounted) {
         setState(() => _isCapturing = false);
-        if (_controller != null && _controller!.value.isInitialized) {
-          await _controller!.startImageStream(_onCameraFrame).catchError((_) {});
+        final c = _controller;
+        if (c != null &&
+            c.value.isInitialized &&
+            !c.value.isStreamingImages) {
+          await c.startImageStream(_onCameraFrame).catchError((_) {});
         }
       }
     }
@@ -250,6 +312,10 @@ class _ScannerScreenState extends State<ScannerScreen>
     );
 
     if (newPage != null && mounted) {
+      if (!_isBatchMode) {
+        Navigator.of(context).pop([newPage]);
+        return;
+      }
       setState(() => _pages.add(newPage));
     }
   }
@@ -317,20 +383,21 @@ class _ScannerScreenState extends State<ScannerScreen>
               child: _buildCameraViewport(),
             ),
             _buildCaptureControls(),
-            PageTray(
-              pages: _pages,
-              isExporting: _isExporting,
-              onSelectPage: _editExistingPage,
-              onDeletePage: (idx) => setState(() => _pages.removeAt(idx)),
-              onReorderPages: (oldIdx, newIdx) {
-                setState(() {
-                  if (newIdx > oldIdx) newIdx -= 1;
-                  final item = _pages.removeAt(oldIdx);
-                  _pages.insert(newIdx, item);
-                });
-              },
-              onExportPdf: _exportPdf,
-            ),
+            if (_isBatchMode)
+              PageTray(
+                pages: _pages,
+                isExporting: _isExporting,
+                onSelectPage: _editExistingPage,
+                onDeletePage: (idx) => setState(() => _pages.removeAt(idx)),
+                onReorderPages: (oldIdx, newIdx) {
+                  setState(() {
+                    if (newIdx > oldIdx) newIdx -= 1;
+                    final item = _pages.removeAt(oldIdx);
+                    _pages.insert(newIdx, item);
+                  });
+                },
+                onExportPdf: _exportPdf,
+              ),
           ],
         ),
       ),
@@ -345,41 +412,22 @@ class _ScannerScreenState extends State<ScannerScreen>
     };
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       color: const Color(0xFF12161C),
       child: Row(
         children: [
-          const Icon(
-            Icons.document_scanner_rounded,
-            color: Color(0xFF00E5FF),
-            size: 22,
+          IconButton(
+            onPressed: () => Navigator.of(context).pop(
+              _pages.isEmpty ? null : List<ScanPage>.from(_pages),
+            ),
+            icon: const Icon(Icons.arrow_back_rounded),
+            tooltip: 'Back to Main Menu',
           ),
-          const SizedBox(width: 8),
           const Text(
             'DocScanning',
             style: TextStyle(
-              fontSize: 18,
+              fontSize: 16,
               fontWeight: FontWeight.w800,
-              letterSpacing: 0.3,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-            decoration: BoxDecoration(
-              color: const Color(0xFF00E676).withOpacity(0.16),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: const Color(0xFF00E676).withOpacity(0.5),
-              ),
-            ),
-            child: const Text(
-              '100% OFFLINE',
-              style: TextStyle(
-                color: Color(0xFF00E676),
-                fontSize: 10,
-                fontWeight: FontWeight.w700,
-              ),
             ),
           ),
           const Spacer(),
@@ -436,10 +484,21 @@ class _ScannerScreenState extends State<ScannerScreen>
                 style: const TextStyle(color: Colors.white70),
               ),
               const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: _importFromGallery,
-                icon: const Icon(Icons.photo_library_rounded),
-                label: const Text('Import from Gallery'),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _initScanner,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Retry Camera'),
+                  ),
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: _importFromGallery,
+                    icon: const Icon(Icons.photo_library_rounded),
+                    label: const Text('Gallery'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -474,6 +533,8 @@ class _ScannerScreenState extends State<ScannerScreen>
                   stabilityProgress: _stabilityProgress,
                 ),
               ),
+              if (_showShutterFlash)
+                Container(color: Colors.white.withValues(alpha: 0.7)),
               if (_focusPointNorm != null)
                 Positioned(
                   left: _focusPointNorm!.dx * constraints.maxWidth - 28,
@@ -529,56 +590,94 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Widget _buildCaptureControls() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
       color: const Color(0xFF12161C),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          IconButton(
-            onPressed: _isCapturing ? null : _importFromGallery,
-            iconSize: 30,
-            icon: const Icon(Icons.photo_library_rounded),
-            tooltip: 'Import from Gallery',
-          ),
-          GestureDetector(
-            onTap: _isCapturing ? null : _captureFromCamera,
-            child: Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 4),
+          // Single vs Batch mode selector
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(
+                value: false,
+                icon: Icon(Icons.crop_portrait_rounded, size: 16),
+                label: Text('Single'),
               ),
-              padding: const EdgeInsets.all(5),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: _isCapturing
-                      ? Colors.white38
-                      : const Color(0xFF00E5FF),
-                  shape: BoxShape.circle,
+              ButtonSegment(
+                value: true,
+                icon: Icon(Icons.burst_mode_rounded, size: 16),
+                label: Text('Batch'),
+              ),
+            ],
+            selected: {_isBatchMode},
+            onSelectionChanged: (set) {
+              setState(() => _isBatchMode = set.first);
+            },
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              IconButton(
+                onPressed: _isCapturing ? null : _importFromGallery,
+                iconSize: 30,
+                icon: const Icon(Icons.photo_library_rounded),
+                tooltip: 'Import from Gallery',
+              ),
+              GestureDetector(
+                onTap: _isCapturing ? null : _captureFromCamera,
+                child: Container(
+                  width: 70,
+                  height: 70,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 4),
+                  ),
+                  padding: const EdgeInsets.all(5),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: _isCapturing
+                          ? Colors.white38
+                          : const Color(0xFF00E5FF),
+                      shape: BoxShape.circle,
+                    ),
+                    child: _isCapturing
+                        ? const Padding(
+                            padding: EdgeInsets.all(16),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.5,
+                              color: Colors.black,
+                            ),
+                          )
+                        : null,
+                  ),
                 ),
-                child: _isCapturing
-                    ? const Padding(
-                        padding: EdgeInsets.all(16),
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.5,
-                          color: Colors.black,
+              ),
+              SizedBox(
+                width: 72,
+                child: _isBatchMode && _pages.isNotEmpty
+                    ? FilledButton(
+                        onPressed: () => Navigator.of(context)
+                            .pop(List<ScanPage>.from(_pages)),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF00E676),
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                        ),
+                        child: Text(
+                          'Done (${_pages.length})',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       )
-                    : null,
+                    : const SizedBox.shrink(),
               ),
-            ),
-          ),
-          SizedBox(
-            width: 48,
-            child: Text(
-              _pages.isEmpty ? '' : '${_pages.length}p',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Color(0xFF00E5FF),
-                fontWeight: FontWeight.w700,
-              ),
-            ),
+            ],
           ),
         ],
       ),

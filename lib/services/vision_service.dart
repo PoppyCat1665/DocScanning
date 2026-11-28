@@ -263,7 +263,11 @@ class VisionService {
   /// as well as colored/pastel paper (via A/B chromatic edges), then bridges outer
   /// border gaps using MORPH_CLOSE while ignoring internal table gridlines.
   static DetectedQuad? _detectQuadInMat(cv.Mat bgr) {
-    final lab = cv.cvtColor(bgr, cv.COLOR_BGR2Lab);
+    // Median blur suppresses fine repeating fabric/bedsheet patterns while
+    // preserving sharp paper-border step edges.
+    final denoised = cv.medianBlur(bgr, 7);
+    final lab = cv.cvtColor(denoised, cv.COLOR_BGR2Lab);
+    denoised.dispose();
     final channels = cv.split(lab);
     lab.dispose();
 
@@ -272,19 +276,19 @@ class VisionService {
     final bChan = channels[2];
 
     // Sensitive edge detection on L (shadows on white-on-white) + A/B (colored/pastel paper)
-    final lBlur = cv.gaussianBlur(lChan, (5, 5), 1.2);
-    final aBlur = cv.gaussianBlur(aChan, (5, 5), 1.2);
-    final bBlur = cv.gaussianBlur(bChan, (5, 5), 1.2);
+    final lBlur = cv.gaussianBlur(lChan, (7, 7), 1.6);
+    final aBlur = cv.gaussianBlur(aChan, (7, 7), 1.6);
+    final bBlur = cv.gaussianBlur(bChan, (7, 7), 1.6);
 
-    final lEdges = cv.canny(lBlur, 25, 85);
-    final aEdges = cv.canny(aBlur, 20, 65);
-    final bEdges = cv.canny(bBlur, 20, 65);
+    final lEdges = cv.canny(lBlur, 35, 110);
+    final aEdges = cv.canny(aBlur, 28, 85);
+    final bEdges = cv.canny(bBlur, 28, 85);
 
     final abEdges = cv.bitwiseOR(aEdges, bEdges);
     final combinedEdges = cv.bitwiseOR(lEdges, abEdges);
 
     // Bridge gaps in outer paper boundary without merging internal gridlines
-    final closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (11, 11));
+    final closeKernel = cv.getStructuringElement(cv.MORPH_RECT, (13, 13));
     final closedEdges = cv.morphologyEx(combinedEdges, cv.MORPH_CLOSE, closeKernel);
 
     // Clean up intermediate Mats
@@ -319,6 +323,10 @@ class VisionService {
       final contour = contours[i];
       final area = cv.contourArea(contour);
       if (area < minArea || area <= bestArea) continue;
+
+      final minRect = cv.minAreaRect(contour);
+      final rectArea = minRect.size.width * minRect.size.height;
+      if (rectArea <= 0 || (area / rectArea) < 0.68) continue;
 
       final peri = cv.arcLength(contour, true);
       for (final factor in [0.02, 0.03, 0.045]) {
@@ -405,7 +413,12 @@ class VisionService {
         ]);
 
         final matrix = cv.getPerspectiveTransform(srcPts, dstPts);
-        final warped = cv.warpPerspective(src, matrix, (targetW, targetH));
+        final warped = cv.warpPerspective(
+          src,
+          matrix,
+          (targetW, targetH),
+          flags: cv.INTER_CUBIC,
+        );
 
         srcPts.dispose();
         dstPts.dispose();

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -11,6 +13,7 @@ enum _PreviewViewMode {
   splitCompare,
   cleanedOnly,
   touchUpBrush,
+  annotate,
 }
 
 class _CleanSnapshot {
@@ -21,6 +24,18 @@ class _CleanSnapshot {
 
   final Uint8List displayBytes;
   final Uint8List maskBytes;
+}
+
+class _AnnotationStroke {
+  const _AnnotationStroke({
+    required this.points,
+    required this.color,
+    required this.normalizedWidth,
+  });
+
+  final List<Offset> points;
+  final Color color;
+  final double normalizedWidth;
 }
 
 class EditScreen extends StatefulWidget {
@@ -46,6 +61,21 @@ class _EditScreenState extends State<EditScreen> {
   List<Offset> _activeStrokePoints = [];
   final List<_CleanSnapshot> _undoStack = [];
 
+  // Annotation state
+  Color _annotColor = const Color(0xFFFF1744);
+  double _annotWidthNorm = 0.008;
+  bool _isHighlighter = false;
+  final List<_AnnotationStroke> _annotations = [];
+  List<Offset> _activeAnnotPoints = [];
+
+  static const List<Color> _annotPalette = [
+    Color(0xFFFF1744), // Red
+    Color(0xFF2979FF), // Blue
+    Color(0xFF00E676), // Green
+    Color(0xFFFFEA00), // Yellow
+    Color(0xFF111111), // Black
+  ];
+
   @override
   void initState() {
     super.initState();
@@ -68,6 +98,7 @@ class _EditScreenState extends State<EditScreen> {
       if (!mounted) return;
 
       _undoStack.clear();
+      _annotations.clear();
       setState(() {
         _page = ScanPage(
           id: _page.id,
@@ -91,7 +122,6 @@ class _EditScreenState extends State<EditScreen> {
     if (_isBusy) return;
 
     if (_page.handwritingRemoved && _page.preCleanBytes != null) {
-      // Revert to pre-cleaned image
       _undoStack.clear();
       setState(() {
         _page = ScanPage(
@@ -140,7 +170,6 @@ class _EditScreenState extends State<EditScreen> {
     if (points.isEmpty || _isBusy) return;
     final originalForInpaint = _page.preCleanBytes ?? _page.displayBytes;
 
-    // Save undo snapshot
     if (_page.handwritingMaskBytes != null) {
       _undoStack.add(_CleanSnapshot(
         displayBytes: _page.displayBytes,
@@ -189,6 +218,76 @@ class _EditScreenState extends State<EditScreen> {
     });
   }
 
+  Future<Uint8List> _bakeAnnotations(Uint8List baseBytes) async {
+    if (_annotations.isEmpty) return baseBytes;
+
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromList(baseBytes, completer.complete);
+    final baseImg = await completer.future;
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    final w = baseImg.width.toDouble();
+    final h = baseImg.height.toDouble();
+    final shortSide = w < h ? w : h;
+
+    canvas.drawImage(baseImg, Offset.zero, Paint());
+
+    for (final stroke in _annotations) {
+      if (stroke.points.isEmpty) continue;
+      final strokeW = stroke.normalizedWidth * shortSide;
+      final paint = Paint()
+        ..color = stroke.color
+        ..strokeWidth = strokeW
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..style = PaintingStyle.stroke;
+
+      if (stroke.points.length == 1) {
+        canvas.drawCircle(
+          Offset(stroke.points.first.dx * w, stroke.points.first.dy * h),
+          strokeW / 2,
+          Paint()..color = stroke.color,
+        );
+      } else {
+        final path = Path()
+          ..moveTo(stroke.points.first.dx * w, stroke.points.first.dy * h);
+        for (int i = 1; i < stroke.points.length; i++) {
+          path.lineTo(stroke.points[i].dx * w, stroke.points[i].dy * h);
+        }
+        canvas.drawPath(path, paint);
+      }
+    }
+
+    final picture = recorder.endRecording();
+    final outImg = await picture.toImage(baseImg.width, baseImg.height);
+    final byteData = await outImg.toByteData(format: ui.ImageByteFormat.png);
+    baseImg.dispose();
+    outImg.dispose();
+    return byteData!.buffer.asUint8List();
+  }
+
+  Future<void> _savePage() async {
+    if (_isBusy) return;
+    if (_annotations.isEmpty) {
+      Navigator.of(context).pop(_page);
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _busyLabel = 'Saving annotations...';
+    });
+
+    try {
+      final baked = await _bakeAnnotations(_page.displayBytes);
+      if (!mounted) return;
+      Navigator.of(context).pop(_page.copyWith(displayBytes: baked));
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final canCompare =
@@ -198,7 +297,7 @@ class _EditScreenState extends State<EditScreen> {
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: const Color(0xFF12161C),
-        title: const Text('Enhance & Clean'),
+        title: const Text('Edit & Clean'),
         actions: [
           if (_viewMode == _PreviewViewMode.touchUpBrush &&
               _undoStack.isNotEmpty)
@@ -207,10 +306,18 @@ class _EditScreenState extends State<EditScreen> {
               icon: const Icon(Icons.undo_rounded),
               tooltip: 'Undo touch-up',
             ),
+          if (_viewMode == _PreviewViewMode.annotate && _annotations.isNotEmpty)
+            IconButton(
+              onPressed: _isBusy
+                  ? null
+                  : () => setState(() => _annotations.removeLast()),
+              icon: const Icon(Icons.undo_rounded),
+              tooltip: 'Undo annotation',
+            ),
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: FilledButton(
-              onPressed: _isBusy ? null : () => Navigator.of(context).pop(_page),
+              onPressed: _isBusy ? null : _savePage,
               style: FilledButton.styleFrom(
                 backgroundColor: const Color(0xFF00E5FF),
                 foregroundColor: Colors.black,
@@ -225,29 +332,30 @@ class _EditScreenState extends State<EditScreen> {
       ),
       body: Column(
         children: [
-          // Top view mode bar when handwriting removal or brush mode is active
-          if (canCompare || _viewMode == _PreviewViewMode.touchUpBrush)
-            Container(
-              color: const Color(0xFF161B22),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          Container(
+            color: const Color(0xFF161B22),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  if (canCompare)
+                  if (canCompare) ...[
                     ChoiceChip(
-                      label: const Text('Split Compare'),
+                      label: const Text('Split'),
                       selected: _viewMode == _PreviewViewMode.splitCompare,
                       onSelected: (_) => setState(
                           () => _viewMode = _PreviewViewMode.splitCompare),
                     ),
-                  if (canCompare) const SizedBox(width: 8),
+                    const SizedBox(width: 6),
+                  ],
                   ChoiceChip(
-                    label: const Text('Result'),
+                    label: const Text('View'),
                     selected: _viewMode == _PreviewViewMode.cleanedOnly,
                     onSelected: (_) => setState(
                         () => _viewMode = _PreviewViewMode.cleanedOnly),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   ChoiceChip(
                     avatar: const Icon(Icons.brush_rounded, size: 16),
                     label: const Text('Touch-Up'),
@@ -255,11 +363,19 @@ class _EditScreenState extends State<EditScreen> {
                     onSelected: (_) => setState(
                         () => _viewMode = _PreviewViewMode.touchUpBrush),
                   ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    avatar: const Icon(Icons.edit_rounded, size: 16),
+                    label: const Text('Annotate'),
+                    selected: _viewMode == _PreviewViewMode.annotate,
+                    onSelected: (_) =>
+                        setState(() => _viewMode = _PreviewViewMode.annotate),
+                  ),
                 ],
               ),
             ),
+          ),
 
-          // Main image preview area
           Expanded(
             child: Stack(
               fit: StackFit.expand,
@@ -271,15 +387,35 @@ class _EditScreenState extends State<EditScreen> {
                   )
                 else if (_viewMode == _PreviewViewMode.touchUpBrush)
                   _buildBrushTouchUpCanvas()
+                else if (_viewMode == _PreviewViewMode.annotate)
+                  _buildAnnotateCanvas()
                 else
                   InteractiveViewer(
                     minScale: 1.0,
                     maxScale: 4.0,
                     child: Center(
-                      child: Image.memory(
-                        _page.displayBytes,
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Image.memory(
+                            _page.displayBytes,
+                            fit: BoxFit.contain,
+                            gaplessPlayback: true,
+                          ),
+                          if (_annotations.isNotEmpty)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: CustomPaint(
+                                  painter: _AnnotationsPainter(
+                                    strokes: _annotations,
+                                    activePoints: const [],
+                                    activeColor: _annotColor,
+                                    activeWidth: _annotWidthNorm,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ),
@@ -310,11 +446,11 @@ class _EditScreenState extends State<EditScreen> {
             ),
           ),
 
-          // Brush Touch-Up controls when in Touch-Up mode
           if (_viewMode == _PreviewViewMode.touchUpBrush)
             _buildTouchUpControls(),
+          if (_viewMode == _PreviewViewMode.annotate)
+            _buildAnnotateControls(),
 
-          // Bottom Filters & Offline Handwriting Removal bar
           SafeArea(
             top: false,
             child: Container(
@@ -423,8 +559,76 @@ class _EditScreenState extends State<EditScreen> {
                     points: _activeStrokePoints,
                     normalizedRadius: _brushRadiusNorm,
                     color: _brushMode == TouchUpMode.eraseHandwriting
-                        ? const Color(0xFFFF5252).withOpacity(0.55)
-                        : const Color(0xFF00E676).withOpacity(0.55),
+                        ? const Color(0xFFFF5252).withValues(alpha: 0.55)
+                        : const Color(0xFF00E676).withValues(alpha: 0.55),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildAnnotateCanvas() {
+    final effectiveColor =
+        _isHighlighter ? _annotColor.withValues(alpha: 0.38) : _annotColor;
+    final effectiveWidth =
+        _isHighlighter ? _annotWidthNorm * 3.0 : _annotWidthNorm;
+
+    return Center(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (details) {
+              final norm = Offset(
+                (details.localPosition.dx / constraints.maxWidth)
+                    .clamp(0.0, 1.0),
+                (details.localPosition.dy / constraints.maxHeight)
+                    .clamp(0.0, 1.0),
+              );
+              setState(() => _activeAnnotPoints = [norm]);
+            },
+            onPanUpdate: (details) {
+              final norm = Offset(
+                (details.localPosition.dx / constraints.maxWidth)
+                    .clamp(0.0, 1.0),
+                (details.localPosition.dy / constraints.maxHeight)
+                    .clamp(0.0, 1.0),
+              );
+              setState(() {
+                _activeAnnotPoints = [..._activeAnnotPoints, norm];
+              });
+            },
+            onPanEnd: (_) {
+              if (_activeAnnotPoints.isEmpty) return;
+              setState(() {
+                _annotations.add(
+                  _AnnotationStroke(
+                    points: List<Offset>.from(_activeAnnotPoints),
+                    color: effectiveColor,
+                    normalizedWidth: effectiveWidth,
+                  ),
+                );
+                _activeAnnotPoints = [];
+              });
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Image.memory(
+                  _page.displayBytes,
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                ),
+                CustomPaint(
+                  painter: _AnnotationsPainter(
+                    strokes: _annotations,
+                    activePoints: _activeAnnotPoints,
+                    activeColor: effectiveColor,
+                    activeWidth: effectiveWidth,
                   ),
                 ),
               ],
@@ -468,6 +672,51 @@ class _EditScreenState extends State<EditScreen> {
               max: 0.06,
               activeColor: const Color(0xFF00E5FF),
               onChanged: (v) => setState(() => _brushRadiusNorm = v),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAnnotateControls() {
+    return Container(
+      color: const Color(0xFF1A2029),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          for (final c in _annotPalette)
+            GestureDetector(
+              onTap: () => setState(() => _annotColor = c),
+              child: Container(
+                width: 26,
+                height: 26,
+                margin: const EdgeInsets.only(right: 8),
+                decoration: BoxDecoration(
+                  color: c,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: _annotColor == c ? Colors.white : Colors.white24,
+                    width: _annotColor == c ? 2.5 : 1,
+                  ),
+                ),
+              ),
+            ),
+          IconButton(
+            onPressed: () => setState(() => _isHighlighter = !_isHighlighter),
+            tooltip: _isHighlighter ? 'Highlighter ON' : 'Pen ON',
+            icon: Icon(
+              Icons.highlight_rounded,
+              color: _isHighlighter ? const Color(0xFFFFEA00) : Colors.white54,
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: _annotWidthNorm,
+              min: 0.004,
+              max: 0.025,
+              activeColor: _annotColor,
+              onChanged: (v) => setState(() => _annotWidthNorm = v),
             ),
           ),
         ],
@@ -560,4 +809,64 @@ class _LiveBrushStrokePainter extends CustomPainter {
         oldDelegate.normalizedRadius != normalizedRadius ||
         oldDelegate.color != color;
   }
+}
+
+class _AnnotationsPainter extends CustomPainter {
+  const _AnnotationsPainter({
+    required this.strokes,
+    required this.activePoints,
+    required this.activeColor,
+    required this.activeWidth,
+  });
+
+  final List<_AnnotationStroke> strokes;
+  final List<Offset> activePoints;
+  final Color activeColor;
+  final double activeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final s in strokes) {
+      _drawStroke(canvas, size, s.points, s.color, s.normalizedWidth);
+    }
+    if (activePoints.isNotEmpty) {
+      _drawStroke(canvas, size, activePoints, activeColor, activeWidth);
+    }
+  }
+
+  void _drawStroke(
+    Canvas canvas,
+    Size size,
+    List<Offset> points,
+    Color color,
+    double normalizedWidth,
+  ) {
+    if (points.isEmpty) return;
+    final w = normalizedWidth * size.shortestSide;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = w
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..style = PaintingStyle.stroke;
+
+    if (points.length == 1) {
+      canvas.drawCircle(
+        Offset(points.first.dx * size.width, points.first.dy * size.height),
+        w / 2,
+        Paint()..color = color,
+      );
+      return;
+    }
+
+    final path = Path()
+      ..moveTo(points.first.dx * size.width, points.first.dy * size.height);
+    for (int i = 1; i < points.length; i++) {
+      path.lineTo(points[i].dx * size.width, points[i].dy * size.height);
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _AnnotationsPainter oldDelegate) => true;
 }
