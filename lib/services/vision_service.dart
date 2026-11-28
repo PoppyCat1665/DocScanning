@@ -322,14 +322,15 @@ class VisionService {
 
     final (contours, hierarchy) = cv.findContours(
       closedEdges,
-      cv.RETR_EXTERNAL,
+      cv.RETR_LIST,
       cv.CHAIN_APPROX_SIMPLE,
     );
     closedEdges.dispose();
     hierarchy.dispose();
 
     final frameArea = (bgr.cols * bgr.rows).toDouble();
-    final minArea = frameArea * 0.14;
+    final minArea = frameArea * 0.12;
+    final maxArea = frameArea * 0.96;
 
     List<Offset>? bestCorners;
     double bestArea = 0;
@@ -337,15 +338,26 @@ class VisionService {
     for (int i = 0; i < contours.length; i++) {
       final contour = contours[i];
       final area = cv.contourArea(contour);
-      if (area < minArea || area <= bestArea) continue;
+      if (area < minArea || area > maxArea || area <= bestArea) continue;
 
       final minRect = cv.minAreaRect(contour);
       final rectArea = minRect.size.width * minRect.size.height;
       if (rectArea <= 0 || (area / rectArea) < 0.68) continue;
 
-      final peri = cv.arcLength(contour, true);
-      for (final factor in [0.012, 0.018, 0.026, 0.036]) {
-        final approx = cv.approxPolyDP(contour, factor * peri, true);
+      // Use convexHull so small border dents or internal graphics touching
+      // the book edge don't break 4-corner detection up close.
+      final hullMat = cv.convexHull(contour);
+      final hullPts = <cv.Point>[];
+      for (int r = 0; r < hullMat.rows; r++) {
+        hullPts.add(cv.Point(hullMat.at<int>(r, 0), hullMat.at<int>(r, 1)));
+      }
+      hullMat.dispose();
+      final hullVec = cv.VecPoint.fromList(hullPts);
+
+      final peri = cv.arcLength(hullVec, true);
+      bool matched = false;
+      for (final factor in [0.012, 0.02, 0.03, 0.045]) {
+        final approx = cv.approxPolyDP(hullVec, factor * peri, true);
         if (approx.length == 4 && cv.isContourConvex(approx)) {
           final pts = <Offset>[];
           for (int k = 0; k < 4; k++) {
@@ -358,10 +370,30 @@ class VisionService {
           approx.dispose();
           bestArea = area;
           bestCorners = _orderCorners(pts);
+          matched = true;
           break;
         }
         approx.dispose();
       }
+
+      // Fallback for up-close rectangular books whose hull has 5-6 slight vertices
+      if (!matched && (area / rectArea) >= 0.78) {
+        final box = cv.boxPoints(minRect);
+        final pts = <Offset>[];
+        for (int k = 0; k < box.length; k++) {
+          pts.add(Offset(
+            (box[k].x / bgr.cols).clamp(0.0, 1.0),
+            (box[k].y / bgr.rows).clamp(0.0, 1.0),
+          ));
+        }
+        box.dispose();
+        if (pts.length == 4) {
+          bestArea = area;
+          bestCorners = _orderCorners(pts);
+        }
+      }
+
+      hullVec.dispose();
     }
 
     contours.dispose();
@@ -490,9 +522,8 @@ class VisionService {
     });
   }
 
-  /// Illumination normalization / background division in LAB space.
-  /// Preserves pastel/colored paper hue (A/B channels) while flattening shadows
-  /// and keeping text and faint table gridlines crisp.
+  /// Gentle CLAHE shadow-lifting & lighting balance in LAB space.
+  /// Evens out shadows without washing out solid colored covers or pastel paper.
   static cv.Mat _applySmartColorPaperSafe(cv.Mat bgr) {
     final lab = cv.cvtColor(bgr, cv.COLOR_BGR2Lab);
     final channels = cv.split(lab);
@@ -502,24 +533,21 @@ class VisionService {
     final a = channels[1];
     final b = channels[2];
 
-    // Estimate smooth illumination background using large morphological closing + Gaussian blur
-    final minDim = math.min(bgr.cols, bgr.rows);
-    int kSize = (minDim / 10).round();
-    if (kSize.isEven) kSize += 1;
-    kSize = kSize.clamp(15, 101);
+    final clahe = cv.createCLAHE(clipLimit: 2.0, tileGridSize: (8, 8));
+    final claheL = clahe.apply(l);
+    clahe.dispose();
 
-    final bgBlur = cv.gaussianBlur(l, (kSize, kSize), 0);
-    // Divide L by background illumination (scale 235 preserves paper highlight without clipping)
-    final normL = cv.divide(l, bgBlur, scale: 235.0);
+    // Blend CLAHE lightness with original L so colors stay rich and natural
+    final balancedL = cv.addWeighted(claheL, 0.55, l, 0.45, 0.0);
 
-    final merged = cv.merge(cv.VecMat.fromList([normL, a, b]));
+    final merged = cv.merge(cv.VecMat.fromList([balancedL, a, b]));
     final out = cv.cvtColor(merged, cv.COLOR_Lab2BGR);
 
     l.dispose();
     a.dispose();
     b.dispose();
-    bgBlur.dispose();
-    normL.dispose();
+    claheL.dispose();
+    balancedL.dispose();
     merged.dispose();
 
     return out;
