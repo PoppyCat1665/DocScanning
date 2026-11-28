@@ -17,7 +17,7 @@ class AppUpdateInfo {
 
 /// Checks GitHub Releases for a newer DocScanning APK on app launch.
 class UpdateService {
-  static const String currentVersion = '1.1.2';
+  static const String currentVersion = '1.1.3';
   static const String _latestReleaseApi =
       'https://api.github.com/repos/PoppyCat1665/DocScanning/releases/latest';
   static const String releasesPageUrl =

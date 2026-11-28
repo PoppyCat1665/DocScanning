@@ -252,20 +252,28 @@ class _ScannerScreenState extends State<ScannerScreen>
 
     setState(() {
       _isCapturing = true;
-      _showShutterFlash = true;
       _stabilityProgress = 0.0;
     });
 
-    Future.delayed(const Duration(milliseconds: 110), () {
-      if (mounted) setState(() => _showShutterFlash = false);
-    });
-
     try {
+      // Capture first; only flash AFTER the frame is stored in memory
+      // so moving the phone after seeing the flash never blurs the photo.
       final xFile = await controller.takePicture();
       final bytes = await xFile.readAsBytes();
 
+      if (mounted) {
+        setState(() => _showShutterFlash = true);
+        Future.delayed(const Duration(milliseconds: 120), () {
+          if (mounted) setState(() => _showShutterFlash = false);
+        });
+      }
+
       if (_isBatchMode) {
-        await _processBatchCapture(bytes);
+        // Release capture lock immediately so the user can move the camera
+        // and scan the next page while OpenCV processes the stored image.
+        if (mounted) setState(() => _isCapturing = false);
+        unawaited(_processBatchCapture(bytes));
+        return;
       } else {
         if (controller.value.isStreamingImages) {
           await controller.stopImageStream().catchError((_) {});

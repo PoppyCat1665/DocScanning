@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../models/scan_page.dart';
 import '../services/document_storage_service.dart';
+import '../services/offline_cleaner_service.dart';
 import '../services/pdf_export_service.dart';
+import '../services/vision_service.dart';
 import 'edit_screen.dart';
 import 'scanner_screen.dart';
 
@@ -21,6 +23,8 @@ class DocumentDetailScreen extends StatefulWidget {
 class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   late ScannedDocument _doc;
   bool _isExporting = false;
+  bool _isBatchProcessing = false;
+  String _batchProgressLabel = '';
 
   @override
   void initState() {
@@ -43,6 +47,99 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       );
       await DocumentStorageService.saveDocument(updatedDoc);
       if (mounted) setState(() => _doc = updatedDoc);
+    }
+  }
+
+  Future<void> _applyFilterToAllPages(FilterPreset preset) async {
+    if (_isBatchProcessing) return;
+    setState(() {
+      _isBatchProcessing = true;
+      _batchProgressLabel = 'Applying ${preset.label} to all pages...';
+    });
+
+    try {
+      final updatedPages = <ScanPage>[];
+      for (int i = 0; i < _doc.pages.length; i++) {
+        if (mounted) {
+          setState(() {
+            _batchProgressLabel =
+                'Applying ${preset.label} (${i + 1}/${_doc.pages.length})...';
+          });
+        }
+        final pg = _doc.pages[i];
+        final filtered =
+            await VisionService.applyFilter(pg.croppedBytes, preset);
+        updatedPages.add(
+          ScanPage(
+            id: pg.id,
+            originalBytes: pg.originalBytes,
+            croppedBytes: pg.croppedBytes,
+            displayBytes: filtered,
+            preCleanBytes: null,
+            handwritingMaskBytes: null,
+            corners: pg.corners,
+            activeFilter: preset,
+            handwritingRemoved: false,
+          ),
+        );
+      }
+
+      final updatedDoc = _doc.copyWith(
+        pages: updatedPages,
+        updatedAt: DateTime.now(),
+      );
+      await DocumentStorageService.saveDocument(updatedDoc);
+      if (mounted) setState(() => _doc = updatedDoc);
+    } finally {
+      if (mounted) setState(() => _isBatchProcessing = false);
+    }
+  }
+
+  Future<void> _removeHandwritingOnAllPages() async {
+    if (_isBatchProcessing) return;
+    setState(() {
+      _isBatchProcessing = true;
+      _batchProgressLabel = 'Removing handwriting on all pages...';
+    });
+
+    try {
+      final updatedPages = <ScanPage>[];
+      for (int i = 0; i < _doc.pages.length; i++) {
+        if (mounted) {
+          setState(() {
+            _batchProgressLabel =
+                'Cleaning page ${i + 1}/${_doc.pages.length}...';
+          });
+        }
+        final pg = _doc.pages[i];
+        final preClean = pg.displayBytes;
+        final cleanRes =
+            await OfflineCleanerService.removeHandwriting(pg.croppedBytes);
+        final finalDisplay = pg.activeFilter == FilterPreset.original
+            ? cleanRes.cleanedBytes
+            : await VisionService.applyFilter(
+                cleanRes.cleanedBytes,
+                pg.activeFilter,
+              );
+
+        updatedPages.add(
+          pg.copyWith(
+            preCleanBytes: preClean,
+            displayBytes: finalDisplay,
+            handwritingMaskBytes: cleanRes.maskBytes,
+            handwritingRemoved: true,
+          ),
+        );
+      }
+
+      final updatedDoc = _doc.copyWith(
+        pages: updatedPages,
+        updatedAt: DateTime.now(),
+      );
+      await DocumentStorageService.saveDocument(updatedDoc);
+      if (mounted) setState(() => _doc = updatedDoc);
+    } finally {
+      if (mounted) setState(() => _isBatchProcessing = false);
     }
   }
 
@@ -147,14 +244,14 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
         ),
         actions: [
           IconButton(
-            onPressed: _addPages,
+            onPressed: _isBatchProcessing ? null : _addPages,
             icon: const Icon(Icons.add_a_photo_rounded),
             tooltip: 'Add Pages',
           ),
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: FilledButton.icon(
-              onPressed: _isExporting ? null : _exportPdf,
+              onPressed: (_isExporting || _isBatchProcessing) ? null : _exportPdf,
               style: FilledButton.styleFrom(
                 backgroundColor: const Color(0xFF00E5FF),
                 foregroundColor: Colors.black,
@@ -177,90 +274,183 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
           ),
         ],
       ),
-      body: ListView.builder(
-        padding: const EdgeInsets.all(14),
-        itemCount: _doc.pages.length,
-        itemBuilder: (context, index) {
-          final page = _doc.pages[index];
-          return Card(
-            color: const Color(0xFF161B22),
-            margin: const EdgeInsets.only(bottom: 14),
-            clipBehavior: Clip.antiAlias,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: const BorderSide(color: Color(0xFF262D38)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                AspectRatio(
-                  aspectRatio: 0.75,
-                  child: GestureDetector(
-                    onTap: () => _editPage(index),
-                    child: Image.memory(
-                      page.displayBytes,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                    ),
-                  ),
-                ),
-                Container(
-                  color: const Color(0xFF12161C),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              // Document-wide lighting & handwriting toolbar
+              Container(
+                color: const Color(0xFF161B22),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      Text(
-                        'Page ${index + 1}',
-                        style: const TextStyle(
+                      const Text(
+                        'All Pages:',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          fontSize: 13,
                         ),
                       ),
-                      if (page.handwritingRemoved) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color:
-                                const Color(0xFF00E676).withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: const Text(
-                            'Cleaned',
-                            style: TextStyle(
-                              color: Color(0xFF00E676),
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
+                      const SizedBox(width: 8),
+                      for (final preset in FilterPreset.values) ...[
+                        ActionChip(
+                          label: Text(preset.label),
+                          onPressed: _isBatchProcessing
+                              ? null
+                              : () => _applyFilterToAllPages(preset),
                         ),
+                        const SizedBox(width: 6),
                       ],
-                      const Spacer(),
-                      TextButton.icon(
-                        onPressed: () => _editPage(index),
-                        icon: const Icon(Icons.tune_rounded, size: 18),
-                        label: const Text('Edit / Annotate'),
-                      ),
-                      IconButton(
-                        onPressed: () => _deletePage(index),
-                        icon: const Icon(
-                          Icons.delete_outline_rounded,
-                          color: Colors.redAccent,
-                          size: 20,
+                      ActionChip(
+                        avatar: const Icon(
+                          Icons.cleaning_services_rounded,
+                          size: 16,
+                          color: Color(0xFF00E676),
                         ),
-                        tooltip: 'Delete page',
+                        label: const Text('Clean Handwriting'),
+                        onPressed: _isBatchProcessing
+                            ? null
+                            : _removeHandwritingOnAllPages,
                       ),
                     ],
                   ),
                 ),
-              ],
+              ),
+              Expanded(
+                child: ListView.builder(
+                  padding: const EdgeInsets.all(14),
+                  itemCount: _doc.pages.length,
+                  itemBuilder: (context, index) {
+                    final page = _doc.pages[index];
+                    return Card(
+                      color: const Color(0xFF161B22),
+                      margin: const EdgeInsets.only(bottom: 14),
+                      clipBehavior: Clip.antiAlias,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: const BorderSide(color: Color(0xFF262D38)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          AspectRatio(
+                            aspectRatio: 0.75,
+                            child: GestureDetector(
+                              onTap: () => _editPage(index),
+                              child: Image.memory(
+                                page.displayBytes,
+                                fit: BoxFit.contain,
+                                gaplessPlayback: true,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            color: const Color(0xFF12161C),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              children: [
+                                Text(
+                                  'Page ${index + 1}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white10,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    page.activeFilter.label,
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ),
+                                if (page.handwritingRemoved) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF00E676)
+                                          .withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      'Cleaned',
+                                      style: TextStyle(
+                                        color: Color(0xFF00E676),
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                const Spacer(),
+                                TextButton.icon(
+                                  onPressed: () => _editPage(index),
+                                  icon:
+                                      const Icon(Icons.tune_rounded, size: 18),
+                                  label: const Text('Edit / Annotate'),
+                                ),
+                                IconButton(
+                                  onPressed: () => _deletePage(index),
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    color: Colors.redAccent,
+                                    size: 20,
+                                  ),
+                                  tooltip: 'Delete page',
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+          if (_isBatchProcessing)
+            Container(
+              color: Colors.black54,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(color: Color(0xFF00E5FF)),
+                    const SizedBox(height: 12),
+                    Text(
+                      _batchProgressLabel,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          );
-        },
+        ],
       ),
     );
   }
