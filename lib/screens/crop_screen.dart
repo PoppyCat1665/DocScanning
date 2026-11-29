@@ -14,10 +14,12 @@ class CropScreen extends StatefulWidget {
     super.key,
     required this.originalBytes,
     required this.initialCorners,
+    this.pageSize = PageSizePreset.auto,
   });
 
   final Uint8List originalBytes;
   final List<Offset> initialCorners;
+  final PageSizePreset pageSize;
 
   @override
   State<CropScreen> createState() => _CropScreenState();
@@ -77,6 +79,7 @@ class _CropScreenState extends State<CropScreen> {
         _corners,
         expectedWidth: img?.width,
         expectedHeight: img?.height,
+        pageSize: widget.pageSize,
       );
       final autoBw = await VisionService.applyFilter(
         croppedBytes,
@@ -90,6 +93,7 @@ class _CropScreenState extends State<CropScreen> {
         displayBytes: autoBw,
         corners: List<Offset>.from(_corners),
         activeFilter: FilterPreset.crispBW,
+        pageSize: widget.pageSize,
       );
 
       if (!mounted) return;

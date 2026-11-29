@@ -38,6 +38,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   bool _showShutterFlash = false;
   bool _autoCaptureEnabled = true;
   late bool _isBatchMode;
+  PageSizePreset _pageSize = PageSizePreset.auto;
+  DateTime _batchCooldownUntil = DateTime.fromMillisecondsSinceEpoch(0);
   FlashMode _flashMode = FlashMode.off;
 
   DetectedQuad? _liveQuad;
@@ -91,7 +93,7 @@ class _ScannerScreenState extends State<ScannerScreen>
 
       final controller = CameraController(
         rear,
-        ResolutionPreset.veryHigh,
+        ResolutionPreset.max,
         enableAudio: false,
         imageFormatGroup: Platform.isIOS
             ? ImageFormatGroup.bgra8888
@@ -225,10 +227,14 @@ class _ScannerScreenState extends State<ScannerScreen>
     setState(() {
       _liveQuad = DetectedQuad(corners: smoothed, areaRatio: quad.areaRatio);
       _prevStableCorners = smoothed;
-      _stabilityProgress = nextProgress;
+      _stabilityProgress =
+          DateTime.now().isBefore(_batchCooldownUntil) ? 0.0 : nextProgress;
     });
 
-    if (_autoCaptureEnabled && nextProgress >= 1.0 && !_isCapturing) {
+    if (_autoCaptureEnabled &&
+        !DateTime.now().isBefore(_batchCooldownUntil) &&
+        nextProgress >= 1.0 &&
+        !_isCapturing) {
       _captureFromCamera();
     }
   }
@@ -269,8 +275,9 @@ class _ScannerScreenState extends State<ScannerScreen>
       }
 
       if (_isBatchMode) {
-        // Release capture lock immediately so the user can move the camera
-        // and scan the next page while OpenCV processes the stored image.
+        // 2-second cooldown before the next picture, while releasing the shutter
+        // immediately so the user can move the camera freely during processing.
+        _batchCooldownUntil = DateTime.now().add(const Duration(seconds: 2));
         if (mounted) setState(() => _isCapturing = false);
         unawaited(_processBatchCapture(bytes));
         return;
@@ -294,6 +301,7 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _processBatchCapture(Uint8List bytes) async {
+    final activePageSize = _pageSize;
     final (w, h) = await _decodeImageDimensions(bytes);
     final detected = await VisionService.detectPaperCorners(
       bytes,
@@ -305,6 +313,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       detected.corners,
       expectedWidth: w,
       expectedHeight: h,
+      pageSize: activePageSize,
     );
     final bwBytes = await VisionService.applyFilter(
       cropped,
@@ -318,6 +327,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       displayBytes: bwBytes,
       corners: detected.corners,
       activeFilter: FilterPreset.crispBW,
+      pageSize: activePageSize,
     );
 
     if (!mounted) return;
@@ -379,6 +389,7 @@ class _ScannerScreenState extends State<ScannerScreen>
         builder: (_) => CropScreen(
           originalBytes: imageBytes,
           initialCorners: detected.corners,
+          pageSize: _pageSize,
         ),
       ),
     );
@@ -672,11 +683,34 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   Widget _buildCaptureControls() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 10, 20, 14),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
       color: const Color(0xFF12161C),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // Page size scale selector (Auto by default, plus A4, A3, US Letter, US Legal)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (final size in PageSizePreset.values) ...[
+                  ChoiceChip(
+                    label: Text(
+                      size.label,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    selected: _pageSize == size,
+                    onSelected: (_) => setState(() => _pageSize = size),
+                  ),
+                  if (size != PageSizePreset.values.last)
+                    const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
           SegmentedButton<bool>(
             segments: const [
               ButtonSegment(

@@ -18,9 +18,15 @@ class PdfExportService {
 
     for (final page in pages) {
       final image = pw.MemoryImage(page.displayBytes);
+      final format = switch (page.pageSize) {
+        PageSizePreset.a4 || PageSizePreset.auto => PdfPageFormat.a4,
+        PageSizePreset.a3 => PdfPageFormat.a3,
+        PageSizePreset.letter => PdfPageFormat.letter,
+        PageSizePreset.legal => PdfPageFormat.legal,
+      };
       doc.addPage(
         pw.Page(
-          pageFormat: PdfPageFormat.a4,
+          pageFormat: format,
           margin: const pw.EdgeInsets.all(16),
           build: (context) => pw.Center(
             child: pw.Image(image, fit: pw.BoxFit.contain),

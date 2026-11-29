@@ -427,6 +427,7 @@ class VisionService {
     List<Offset> normalizedCorners, {
     int? expectedWidth,
     int? expectedHeight,
+    PageSizePreset pageSize = PageSizePreset.auto,
   }) {
     return Isolate.run(() {
       cv.Mat src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
@@ -452,8 +453,17 @@ class VisionService {
         final leftHeight = (bl - tl).distance;
         final rightHeight = (br - tr).distance;
 
-        final targetW = math.max(topWidth, bottomWidth).round().clamp(64, 4000);
-        final targetH = math.max(leftHeight, rightHeight).round().clamp(64, 4000);
+        int targetW = math.max(topWidth, bottomWidth).round().clamp(64, 4000);
+        int targetH = math.max(leftHeight, rightHeight).round().clamp(64, 4000);
+
+        final fixedRatio = pageSize.portraitAspectRatio;
+        if (fixedRatio != null) {
+          if (targetW >= targetH) {
+            targetH = (targetW / fixedRatio).round().clamp(64, 4000);
+          } else {
+            targetH = (targetW * fixedRatio).round().clamp(64, 4000);
+          }
+        }
 
         final srcPts = cv.VecPoint.fromList([
           cv.Point(tl.dx.round(), tl.dy.round()),
@@ -473,7 +483,7 @@ class VisionService {
           src,
           matrix,
           (targetW, targetH),
-          flags: cv.INTER_CUBIC,
+          flags: cv.INTER_LANCZOS4,
         );
 
         srcPts.dispose();
@@ -625,7 +635,9 @@ class VisionService {
     // Force detected table lines to black (0) on the white background B&W output
     final notLines = cv.bitwiseNOT(allLines);
     final preserved = cv.bitwiseAND(bw, notLines);
-    final outBgr = cv.cvtColor(preserved, cv.COLOR_GRAY2BGR);
+    // Subtle anti-aliasing pass removes jagged binary stair-stepping on text edges
+    final antiAliased = cv.gaussianBlur(preserved, (3, 3), 0.55);
+    final outBgr = cv.cvtColor(antiAliased, cv.COLOR_GRAY2BGR);
 
     gray.dispose();
     bg.dispose();
@@ -640,6 +652,7 @@ class VisionService {
     allLines.dispose();
     notLines.dispose();
     preserved.dispose();
+    antiAliased.dispose();
 
     return outBgr;
   }
