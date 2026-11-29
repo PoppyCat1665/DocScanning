@@ -522,8 +522,8 @@ class VisionService {
     });
   }
 
-  /// Gentle CLAHE shadow-lifting & lighting balance in LAB space.
-  /// Evens out shadows without washing out solid colored covers or pastel paper.
+  /// Illumination normalization using morphological dilation on L (lifts shadows
+  /// to crisp white paper) + mild A/B chroma boost so colors stay rich and vibrant.
   static cv.Mat _applySmartColorPaperSafe(cv.Mat bgr) {
     final lab = cv.cvtColor(bgr, cv.COLOR_BGR2Lab);
     final channels = cv.split(lab);
@@ -533,21 +533,47 @@ class VisionService {
     final a = channels[1];
     final b = channels[2];
 
-    final clahe = cv.createCLAHE(clipLimit: 2.0, tileGridSize: (8, 8));
-    final claheL = clahe.apply(l);
-    clahe.dispose();
+    // Estimate local paper/illumination ceiling via dilation + blur so shadows
+    // are lifted without washing out colored regions to white.
+    final minDim = math.min(bgr.cols, bgr.rows);
+    int kSize = (minDim / 18).round();
+    if (kSize.isEven) kSize += 1;
+    kSize = kSize.clamp(15, 65);
 
-    // Blend CLAHE lightness with original L so colors stay rich and natural
-    final balancedL = cv.addWeighted(claheL, 0.55, l, 0.45, 0.0);
+    final dilKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (kSize, kSize));
+    final dilatedL = cv.dilate(l, dilKernel);
+    final bgSurface = cv.gaussianBlur(dilatedL, (kSize, kSize), 0);
 
-    final merged = cv.merge(cv.VecMat.fromList([balancedL, a, b]));
+    // Divide L by the local highlight ceiling, then blend 65/35 with original L
+    // to keep midtones/colors rich while brightening shadowed paper.
+    final divL = cv.divide(l, bgSurface, scale: 245.0);
+    final balancedL = cv.addWeighted(divL, 0.65, l, 0.35, 0.0);
+
+    // Gently boost A and B chroma around neutral 128 so colors don't look pale
+    final aFloat = a.convertTo(cv.MatType.CV_32FC1);
+    final bFloat = b.convertTo(cv.MatType.CV_32FC1);
+    final aBoost = cv.addWeighted(aFloat, 1.18, aFloat, 0.0, -128.0 * 0.18);
+    final bBoost = cv.addWeighted(bFloat, 1.18, bFloat, 0.0, -128.0 * 0.18);
+    final aOut = aBoost.convertTo(cv.MatType.CV_8UC1);
+    final bOut = bBoost.convertTo(cv.MatType.CV_8UC1);
+
+    final merged = cv.merge(cv.VecMat.fromList([balancedL, aOut, bOut]));
     final out = cv.cvtColor(merged, cv.COLOR_Lab2BGR);
 
     l.dispose();
     a.dispose();
     b.dispose();
-    claheL.dispose();
+    dilKernel.dispose();
+    dilatedL.dispose();
+    bgSurface.dispose();
+    divL.dispose();
     balancedL.dispose();
+    aFloat.dispose();
+    bFloat.dispose();
+    aBoost.dispose();
+    bBoost.dispose();
+    aOut.dispose();
+    bOut.dispose();
     merged.dispose();
 
     return out;

@@ -175,20 +175,23 @@ class OfflineCleanerService {
     rawTableLines.dispose();
 
     // -----------------------------------------------------------------------
-    // STAGE 1B: HSV Color Isolation (Blue/Colored Pens) + Graphite Pencil
+    // STAGE 1B: HSV Color Isolation (Thin Pen Strokes Only) + Graphite Pencil
     // -----------------------------------------------------------------------
     final hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV);
-    // Colored pen ink: noticeable saturation (S >= 28) & not blown-out white
-    final lowSatLower = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [0, 28, 25]);
-    final lowSatUpper = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [180, 255, 245]);
-    final coloredInkMask = cv.inRange(hsv, lowSatLower, lowSatUpper);
+    // Colored pen ink: noticeable saturation (S >= 35) AND must be a thin foreground stroke
+    // (intersected with fgBinary so solid colored banners/illustrations are never erased!)
+    final lowSatLower = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [0, 35, 25]);
+    final lowSatUpper = cv.Mat.fromList(1, 3, cv.MatType.CV_8UC1, [180, 255, 240]);
+    final rawColored = cv.inRange(hsv, lowSatLower, lowSatUpper);
+    final coloredInkMask = cv.bitwiseAND(rawColored, fgBinary);
     hsv.dispose();
     lowSatLower.dispose();
     lowSatUpper.dispose();
+    rawColored.dispose();
 
     // Light/medium gray graphite pencil: foreground pixels with mid-range L
-    final pencilLower = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [65]);
-    final pencilUpper = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [215]);
+    final pencilLower = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [75]);
+    final pencilUpper = cv.Mat.fromList(1, 1, cv.MatType.CV_8UC1, [205]);
     final midGray = cv.inRange(lChannel, pencilLower, pencilUpper);
     final graphiteMask = cv.bitwiseAND(fgBinary, midGray);
     pencilLower.dispose();
@@ -201,7 +204,7 @@ class OfflineCleanerService {
     graphiteMask.dispose();
 
     // -----------------------------------------------------------------------
-    // STAGE 1C: Printed Text vs. Variable-Stroke Handwriting (Connected Components)
+    // STAGE 1C: Protect Printed Text & Graphic Designs vs. Thin Handwriting
     // -----------------------------------------------------------------------
     final notTable = cv.bitwiseNOT(protectedTableMask);
     final fgNoTable = cv.bitwiseAND(fgBinary, notTable);
@@ -228,9 +231,10 @@ class OfflineCleanerService {
       cv.CCL_DEFAULT,
     );
 
-    // Build a printed-text protection mask & handwriting mask
+    // Protect printed text & large graphics/illustrations; only target thin handwriting
     final protectedPrintedMask = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
     final handwritingCompMask = cv.Mat.zeros(h, w, cv.MatType.CV_8UC1);
+    final maxStrokeHalfWidth = math.max(5.5, math.min(w, h) * 0.008);
 
     for (int label = 1; label < numLabels; label++) {
       final compX = stats.at<int>(label, cv.CC_STAT_LEFT);
@@ -255,16 +259,22 @@ class OfflineCleanerService {
         compH,
       );
 
-      // Strictly uniform, compact printed glyphs
-      final isUniformPrintedGlyph = compH >= 8 &&
-          compH <= math.max(36, h ~/ 38) &&
-          compW <= math.max(42, w ~/ 28) &&
-          aspect >= 0.2 &&
-          aspect <= 2.4 &&
-          fillRatio >= 0.22 &&
-          swStats.cvRatio < 0.34;
+      // Protect large illustrations/logos/banners & thick printed headings
+      final isLargeGraphicOrTitle =
+          (compW > w ~/ 10 && compH > h ~/ 10) ||
+          swStats.mean > maxStrokeHalfWidth ||
+          (area > bboxArea * 0.62 && compH > 20);
 
-      if (isUniformPrintedGlyph) {
+      // Protect uniform printed glyphs
+      final isUniformPrintedGlyph = compH >= 8 &&
+          compH <= math.max(44, h ~/ 30) &&
+          compW <= math.max(50, w ~/ 24) &&
+          aspect >= 0.18 &&
+          aspect <= 2.6 &&
+          fillRatio >= 0.20 &&
+          swStats.cvRatio < 0.38;
+
+      if (isLargeGraphicOrTitle || isUniformPrintedGlyph) {
         cv.rectangle(
           protectedPrintedMask,
           cv.Rect(compX, compY, compW, compH),
